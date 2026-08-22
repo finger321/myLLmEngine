@@ -1,0 +1,5 @@
+transformers>=4.51.0
+safetensors>=0.4.3
+pytest>=8.0
+numpy>=1.26
+

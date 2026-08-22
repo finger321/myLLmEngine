@@ -1,0 +1,4 @@
+model_name: Qwen/Qwen3-0.6B
+dtype: bfloat16
+device: cuda
+

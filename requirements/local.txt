@@ -1,0 +1,5 @@
+-r common.txt
+
+# 本地环境请根据机器情况安装 PyTorch。
+# 例如 CPU 环境可以使用官方提供的 CPU wheel。
+
