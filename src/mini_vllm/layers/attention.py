@@ -1,2 +1,184 @@
-"""Attention implementations used by the model layers."""
+"""Attention layers used by mini-vLLM models."""
 
+from __future__ import annotations
+
+import torch.nn.functional as F
+from torch import Tensor, nn
+
+from ..cache import ContiguousKVCache
+from .norm import RMSNorm
+from .rotary_embedding import RotaryEmbedding
+
+
+class Qwen3Attention(nn.Module):
+    """Qwen3 grouped-query self-attention for the M1 dense model.
+
+    The layer supports both full-sequence attention and incremental decoding
+    with a contiguous KV cache.
+
+    Tensor layouts:
+
+    - ``hidden_states``: ``[batch_size, seq_len, hidden_size]``
+    - projected Q: ``[batch_size, num_attention_heads, seq_len, head_dim]``
+    - projected K/V: ``[batch_size, num_key_value_heads, seq_len, head_dim]``
+    - output: ``[batch_size, seq_len, hidden_size]``
+
+    Args:
+        hidden_size: Model hidden dimension.
+        num_attention_heads: Number of query attention heads.
+        num_key_value_heads: Number of key/value heads used by GQA.
+        head_dim: Dimension of each attention head. If omitted, it is
+            computed as ``hidden_size // num_attention_heads``.
+        max_position_embeddings: Maximum sequence position supported by RoPE.
+        rope_theta: RoPE frequency base from the Qwen3 configuration.
+        rms_norm_eps: Epsilon used by the Q/K RMSNorm layers.
+        bias: Whether Q/K/V/O projections use bias. Qwen3 Dense uses False.
+    """
+
+    def __init__(
+        self,
+        hidden_size: int,
+        num_attention_heads: int,
+        num_key_value_heads: int,
+        head_dim: int | None = None,
+        max_position_embeddings: int = 4096,
+        rope_theta: float = 10000.0,
+        rms_norm_eps: float = 1e-6,
+        bias: bool = False,
+    ) -> None:
+        super().__init__()
+
+        if hidden_size <= 0:
+            raise ValueError("hidden_size must be positive")
+        if num_attention_heads <= 0:
+            raise ValueError("num_attention_heads must be positive")
+        if num_key_value_heads <= 0:
+            raise ValueError("num_key_value_heads must be positive")
+        if num_attention_heads % num_key_value_heads != 0:
+            raise ValueError(
+                "num_attention_heads must be divisible by num_key_value_heads"
+            )
+
+        if head_dim is None:
+            if hidden_size % num_attention_heads != 0:
+                raise ValueError(
+                    "hidden_size must be divisible by num_attention_heads"
+                )
+            head_dim = hidden_size // num_attention_heads
+        elif head_dim <= 0:
+            raise ValueError("head_dim must be positive")
+
+        self.hidden_size = hidden_size
+        self.num_attention_heads = num_attention_heads
+        self.num_key_value_heads = num_key_value_heads
+        self.num_key_value_groups = num_attention_heads // num_key_value_heads
+        self.head_dim = head_dim
+
+        self.q_proj = nn.Linear(
+            hidden_size,
+            num_attention_heads * head_dim,
+            bias=bias,
+        )
+        self.k_proj = nn.Linear(
+            hidden_size,
+            num_key_value_heads * head_dim,
+            bias=bias,
+        )
+        self.v_proj = nn.Linear(
+            hidden_size,
+            num_key_value_heads * head_dim,
+            bias=bias,
+        )
+        self.o_proj = nn.Linear(
+            num_attention_heads * head_dim,
+            hidden_size,
+            bias=bias,
+        )
+
+        # Qwen3 applies these norms on the final head dimension D.
+        self.q_norm = RMSNorm(head_dim, eps=rms_norm_eps)
+        self.k_norm = RMSNorm(head_dim, eps=rms_norm_eps)
+
+        self.rotary_emb = RotaryEmbedding(
+            head_dim=head_dim,
+            max_position_embeddings=max_position_embeddings,
+            base=rope_theta,
+        )
+
+    def forward(
+        self,
+        hidden_states: Tensor,
+        positions: Tensor,
+        kv_cache: ContiguousKVCache | None = None,
+    ) -> Tensor:
+        """Apply Qwen3 self-attention with an optional KV cache.
+
+        Args:
+            hidden_states: Input tensor with shape
+                ``[batch_size, seq_len, hidden_size]``.
+            positions: Position ids with shape ``[batch_size, seq_len]`` or
+                shared position ids with shape ``[seq_len]``.
+            kv_cache: Cache for this transformer layer. New keys and values
+                are appended when the cache is provided.
+
+        Returns:
+            Tensor with shape ``[batch_size, seq_len, hidden_size]``.
+
+        """
+        if hidden_states.ndim != 3:
+            raise ValueError(
+                "hidden_states must have shape [batch_size, seq_len, hidden_size]"
+            )
+        if hidden_states.shape[-1] != self.hidden_size:
+            raise ValueError("hidden_states last dimension must equal hidden_size")
+
+        b, seq_len, _ = hidden_states.shape
+
+        # 获取qkv
+        q = self.q_proj(hidden_states)
+        k = self.k_proj(hidden_states)
+        v = self.v_proj(hidden_states)
+        # 分成head 和 head_dim
+        q = q.view(b, seq_len, self.num_attention_heads, self.head_dim)
+        k = k.view(b, seq_len, self.num_key_value_heads, self.head_dim)
+        v = v.view(b, seq_len, self.num_key_value_heads, self.head_dim)
+
+        q = self.q_norm(q)
+        k = self.k_norm(k)
+
+        q = q.transpose(1, 2)
+        k = k.transpose(1, 2)
+        v = v.transpose(1, 2)
+
+        q, k = self.rotary_emb(positions, q, k)
+
+        if kv_cache is not None:
+            # Keep the cache in its compact GQA layout. Repeat K/V only for
+            # the attention computation below.
+            kv_cache.append(k, v)
+            k, v = kv_cache.get()
+
+        # Prefill has q_len == k_len and needs a causal mask. During
+        # single-token decode, q_len == 1 while K/V contains the past and
+        # current token, so every cached position is valid.
+        is_causal = q.shape[2] == k.shape[2]
+
+        k = k.repeat_interleave(self.num_key_value_groups, dim=1)
+        v = v.repeat_interleave(self.num_key_value_groups, dim=1)
+
+        attn_output = F.scaled_dot_product_attention(
+            q,
+            k,
+            v,
+            is_causal=is_causal,
+            dropout_p=0.0,
+        )
+
+        attn_output = (
+            attn_output
+            .transpose(1, 2)
+            .contiguous()
+            .view(b, seq_len, self.num_attention_heads * self.head_dim)
+        )
+
+        return self.o_proj(attn_output)

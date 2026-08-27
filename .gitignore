@@ -17,7 +17,7 @@ env/
 *.pth
 
 checkpoints/
-models/
+/models/
 data/
 outputs/
 logs/
@@ -30,4 +30,3 @@ benchmarks/results/
 dist/
 build/
 *.egg-info/
-
