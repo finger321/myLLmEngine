@@ -165,3 +165,4 @@ class LLMEngine:
 
         completion_ids = output_ids[:, prompt_len:]
         return self.tokenizer.batch_decode(completion_ids, skip_special_tokens=True)
+    
